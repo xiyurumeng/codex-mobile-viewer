@@ -1,7 +1,9 @@
+import fs from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import { createHash } from "node:crypto";
 
 const ALLOWED_AGENT_PHASES = new Set(["commentary", "final_answer"]);
-export const PARSER_REVISION = 5;
+export const PARSER_REVISION = 6;
 
 function quoteMarkdown(text) {
   return String(text).split(/\r?\n/u).map((line) => "> " + line).join("\n");
@@ -88,40 +90,109 @@ function pushAgentMessage(turns, text, phase, timestamp) {
 
 function parseEventMessages(records) {
   const turns = [];
-  for (const record of records) {
-    if (record?.type !== "event_msg" || !record.payload) continue;
-    const payload = record.payload;
-    if (payload.type === "user_message") pushUserTurn(turns, payload.message, record.timestamp);
-    else if (payload.type === "agent_message") pushAgentMessage(turns, payload.message, payload.phase, record.timestamp);
-    else if (payload.type === "thread_rolled_back") {
-      const count = Number.isSafeInteger(payload.num_turns) && payload.num_turns > 0 ? payload.num_turns : 0;
-      if (count) turns.splice(Math.max(0, turns.length - count), count);
-    }
-  }
+  records.forEach((record) => appendEventRecord(turns, record));
   return turns;
+}
+
+function appendEventRecord(turns, record) {
+  if (record?.type !== "event_msg" || !record.payload) return;
+  const payload = record.payload;
+  if (payload.type === "user_message") pushUserTurn(turns, payload.message, record.timestamp);
+  else if (payload.type === "agent_message") pushAgentMessage(turns, payload.message, payload.phase, record.timestamp);
+  else if (payload.type === "thread_rolled_back") {
+    const count = Number.isSafeInteger(payload.num_turns) && payload.num_turns > 0 ? payload.num_turns : 0;
+    if (count) turns.splice(Math.max(0, turns.length - count), count);
+  }
 }
 
 function parseResponseItems(records) {
   const turns = [];
-  for (const record of records) {
-    const payload = record?.type === "response_item" ? record.payload : null;
-    if (payload?.type !== "message") continue;
-    const text = textFromContent(payload.content);
-    if (payload.role === "user") pushUserTurn(turns, text, record.timestamp);
-    if (payload.role === "assistant") pushAgentMessage(turns, text, payload.phase ?? "final_answer", record.timestamp);
-  }
+  records.forEach((record) => appendResponseRecord(turns, record));
   return turns;
 }
 
-export function parseSession(text, { title = "未命名对话" } = {}) {
-  const { records, errors } = parseJsonLines(text);
-  const hasVisibleEvents = records.some((record) =>
-    record?.type === "event_msg" && ["user_message", "agent_message", "thread_rolled_back"].includes(record.payload?.type));
-  const turns = hasVisibleEvents ? parseEventMessages(records) : parseResponseItems(records);
+function appendResponseRecord(turns, record) {
+  const payload = record?.type === "response_item" ? record.payload : null;
+  if (payload?.type !== "message") return;
+  const text = textFromContent(payload.content);
+  if (payload.role === "user") pushUserTurn(turns, text, record.timestamp);
+  if (payload.role === "assistant") pushAgentMessage(turns, text, payload.phase ?? "final_answer", record.timestamp);
+}
+
+function sessionFromParts(eventTurns, responseTurns, errors, title) {
+  const turns = eventTurns.length ? eventTurns : responseTurns;
   const messages = turns.flatMap((turn) => turn.messages);
   const firstTimestamp = messages.find((message) => message.timestamp)?.timestamp ?? null;
   const updatedAt = [...messages].reverse().find((message) => message.timestamp)?.timestamp ?? firstTimestamp;
   return { title, firstTimestamp, updatedAt, turns: turns.length, messages, parseErrors: errors };
+}
+
+function readJsonLinesFile(file, onRecord) {
+  const fd = fs.openSync(file, "r");
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  const decoder = new StringDecoder("utf8");
+  const errors = [];
+  let pending = "";
+  let lineNumber = 0;
+  let stopped = false;
+
+  const consume = (line) => {
+    lineNumber += 1;
+    if (!line.trim()) return;
+    try {
+      if (onRecord(JSON.parse(line), lineNumber) === false) stopped = true;
+    } catch {
+      errors.push(lineNumber);
+    }
+  };
+
+  try {
+    while (!stopped) {
+      const bytes = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (!bytes) break;
+      pending += decoder.write(buffer.subarray(0, bytes));
+      let newline;
+      while (!stopped && (newline = pending.indexOf("\n")) >= 0) {
+        const line = pending.slice(0, newline).replace(/\r$/u, "");
+        pending = pending.slice(newline + 1);
+        consume(line);
+      }
+    }
+    if (!stopped) {
+      pending += decoder.end();
+      if (pending) consume(pending.replace(/\r$/u, ""));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return errors;
+}
+
+export function parseSession(text, { title = "未命名对话" } = {}) {
+  const { records, errors } = parseJsonLines(text);
+  const eventTurns = parseEventMessages(records);
+  const responseTurns = parseResponseItems(records);
+  const hasVisibleEvents = records.some((record) =>
+    record?.type === "event_msg" && ["user_message", "agent_message", "thread_rolled_back"].includes(record.payload?.type));
+  return sessionFromParts(hasVisibleEvents ? eventTurns : [], hasVisibleEvents ? [] : responseTurns, errors, title);
+}
+
+export function parseSessionFile(file, { title = "未命名对话" } = {}) {
+  const eventTurns = [];
+  const responseTurns = [];
+  let hasVisibleEvents = false;
+  const errors = readJsonLinesFile(file, (record) => {
+    if (record?.type === "event_msg") {
+      if (["user_message", "agent_message", "thread_rolled_back"].includes(record.payload?.type)) {
+        hasVisibleEvents = true;
+      }
+      appendEventRecord(eventTurns, record);
+    }
+    if (record?.type === "response_item" && record.payload?.type === "message") {
+      appendResponseRecord(responseTurns, record);
+    }
+  });
+  return sessionFromParts(hasVisibleEvents ? eventTurns : [], hasVisibleEvents ? [] : responseTurns, errors, title);
 }
 
 export function stableThreadFingerprint(session) {
@@ -160,6 +231,10 @@ function humanizeTaskPath(value) {
 export function extractSessionDescriptor(text) {
   const { records } = parseJsonLines(text);
   const payload = records.find((record) => record?.type === "session_meta")?.payload;
+  return descriptorFromPayload(payload);
+}
+
+function descriptorFromPayload(payload) {
   const id = nonemptyString(payload?.id);
   if (!id) return null;
 
@@ -189,6 +264,16 @@ export function extractSessionDescriptor(text) {
     },
     fallbackTitle: taskTitle
   };
+}
+
+export function extractSessionDescriptorFromFile(file) {
+  let descriptor = null;
+  readJsonLinesFile(file, (record) => {
+    if (record?.type !== "session_meta") return;
+    descriptor = descriptorFromPayload(record.payload);
+    return false;
+  });
+  return descriptor;
 }
 
 export function readThreadIndex(text) {

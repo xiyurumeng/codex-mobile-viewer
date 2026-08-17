@@ -1,9 +1,10 @@
 $ErrorActionPreference = 'Stop'
 $taskName = 'Codex Mobile Viewer Sync'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$entry = Join-Path $projectRoot 'sync-auto.cmd'
+$entry = Join-Path $PSScriptRoot 'run-scheduled-sync.ps1'
 $config = Get-Content -LiteralPath (Join-Path $projectRoot 'data\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c "' + $entry + '"')
+$actionArguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $entry + '"'
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $actionArguments -WorkingDirectory $projectRoot
 $offsets = @(0) + @($config.sync.retryMinutes | ForEach-Object { [int]$_ })
 $triggerTimes = foreach ($time in @($config.sync.dailyTimes)) {
   $parsed = [DateTime]::ParseExact([string]$time, 'HH:mm', [Globalization.CultureInfo]::InvariantCulture)

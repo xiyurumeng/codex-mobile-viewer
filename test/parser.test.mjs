@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import {
-  extractSessionDescriptor, latestTimestamp, normalizeUserMessage, parseSession, readThreadIndex
+  extractSessionDescriptor, extractSessionDescriptorFromFile, latestTimestamp, normalizeUserMessage,
+  parseSession, parseSessionFile, readThreadIndex
 } from "../src/core/parser.mjs";
 
 const lines = (...items) => items.map((item) => JSON.stringify(item)).join("\n");
@@ -107,4 +110,22 @@ test("conflicting side-task parents are marked orphaned instead of guessed", () 
 
 test("rejects a damaged desktop thread index", () => {
   assert.throws(() => readThreadIndex('{"id":"valid"}\n{damaged'), /桌面对话索引/u);
+});
+
+test("streams session files without retaining ignored records", () => {
+  const file = path.join(import.meta.dirname, ".tmp", `stream-${process.pid}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const ignored = JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { text: "x".repeat(1024 * 1024) } } });
+  fs.writeFileSync(file, [
+    JSON.stringify({ type: "session_meta", payload: { id: "stream-id" } }),
+    ignored,
+    JSON.stringify(event("event_msg", { type: "user_message", message: "保留" })),
+    JSON.stringify(event("event_msg", { type: "agent_message", phase: "final_answer", message: "答案" }))
+  ].join("\n"), "utf8");
+  try {
+    assert.equal(extractSessionDescriptorFromFile(file).id, "stream-id");
+    assert.deepEqual(parseSessionFile(file).messages.map((message) => message.text), ["保留", "答案"]);
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
 });

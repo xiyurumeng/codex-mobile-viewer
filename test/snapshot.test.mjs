@@ -120,7 +120,7 @@ test("builds a signed encrypted snapshot and reuses unchanged thread ciphertext"
   }
 });
 
-test("uses the desktop index for ordinary conversations and still groups side tasks", () => {
+test("uses the desktop index for ordinary conversations and excludes side tasks", () => {
   const temporaryRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), ".tmp");
   fs.mkdirSync(temporaryRoot, { recursive: true });
   const root = fs.mkdtempSync(path.join(temporaryRoot, "cmv-tree-"));
@@ -173,13 +173,10 @@ test("uses the desktop index for ordinary conversations and still groups side ta
     });
     const index = readEncryptedIndex(output, contentKey);
     const parent = index.threads.find((thread) => thread.title === "父对话");
-    const child = index.threads.find((thread) => thread.title === "Frontend audit");
     const fork = index.threads.find((thread) => thread.title === "普通派生对话");
-    assert.equal(built.threads, 3);
-    assert.equal(Object.keys(built.sources).length, 3);
-    assert.equal(child.relation.kind, "side-task");
-    assert.equal(child.relation.parentId, parent.id);
-    assert.equal(child.relation.orphaned, false);
+    assert.equal(built.threads, 2);
+    assert.equal(Object.keys(built.sources).length, 2);
+    assert.equal(index.threads.some((thread) => thread.title === "Frontend audit"), false);
     assert.equal(fork.relation.kind, "conversation");
     assert.equal(fork.relation.parentId, null);
     assert.equal(index.threads.some((thread) => thread.title === "未命名对话"), false);
@@ -194,10 +191,10 @@ test("uses the desktop index for ordinary conversations and still groups side ta
   }
 });
 
-test("keeps an explicit side task as orphaned when its hidden parent is not indexed", () => {
+test("excludes a side task regardless of filesystem traversal order", () => {
   const temporaryRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), ".tmp");
   fs.mkdirSync(temporaryRoot, { recursive: true });
-  const root = fs.mkdtempSync(path.join(temporaryRoot, "cmv-orphan-"));
+  const root = fs.mkdtempSync(path.join(temporaryRoot, "cmv-order-"));
   try {
     const sessions = path.join(root, "sessions");
     const web = path.join(root, "web");
@@ -205,34 +202,80 @@ test("keeps an explicit side task as orphaned when its hidden parent is not inde
     fs.mkdirSync(sessions);
     fs.mkdirSync(web);
     fs.writeFileSync(path.join(web, "index.html"), "<h1>shell</h1>");
-    fs.writeFileSync(path.join(root, "index.jsonl"), "");
-    fs.writeFileSync(path.join(sessions, "hidden-parent.jsonl"), [
-      line("session_meta", { id: "hidden-parent" }, "2026-01-01T00:00:00Z"),
-      line("event_msg", { type: "user_message", message: "hidden" }, "2026-01-01T00:00:01Z")
-    ].join("\n"));
-    fs.writeFileSync(path.join(sessions, "visible-child.jsonl"), [
+    fs.writeFileSync(path.join(root, "index.jsonl"), `${JSON.stringify({ id: "raw-parent-id", thread_name: "父对话" })}\n`);
+    // The child filename sorts before the parent filename. It must still be
+    // excluded because side tasks are no longer part of the phone snapshot.
+    fs.writeFileSync(path.join(sessions, "a-child.jsonl"), [
       line("session_meta", {
-        id: "visible-child", parent_thread_id: "hidden-parent",
+        id: "raw-child-id", parent_thread_id: "raw-parent-id",
         source: { subagent: { thread_spawn: {
-          parent_thread_id: "hidden-parent", depth: 1, agent_path: "/root/orphan_audit"
+          parent_thread_id: "raw-parent-id", depth: 1, agent_path: "/root/order_check"
         } } }
       }, "2026-01-01T00:00:02Z"),
-      line("event_msg", { type: "user_message", message: "child" }, "2026-01-01T00:00:03Z")
+      line("event_msg", { type: "user_message", message: "子任务" }, "2026-01-01T00:00:03Z")
+    ].join("\n"));
+    fs.writeFileSync(path.join(sessions, "z-parent.jsonl"), [
+      line("session_meta", { id: "raw-parent-id" }, "2026-01-01T00:00:00Z"),
+      line("event_msg", { type: "user_message", message: "父问题" }, "2026-01-01T00:00:01Z")
     ].join("\n"));
 
-    const contentKey = Buffer.alloc(32, 8);
+    const contentKey = Buffer.alloc(32, 10);
     const keys = createSigningKeyPair();
-    const built = buildSnapshot({
+    buildSnapshot({
+      sessionsRoot: sessions,
+      sessionIndexPath: path.join(root, "index.jsonl"),
+      webDir: web,
+      outputDir: output,
+      contentKey,
+      keyEnvelope: wrapContentKey(contentKey, "test-passphrase", 1000),
+      publicKey: keys.publicKey,
+      privateKey: keys.privateKey
+    });
+    const index = readEncryptedIndex(output, contentKey);
+    const parent = index.threads.find((thread) => thread.title === "父对话");
+    assert.ok(parent);
+    assert.equal(index.threads.some((thread) => thread.title === "Order check"), false);
+    assert.equal(index.threads.length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    try { fs.rmdirSync(temporaryRoot); } catch {}
+  }
+});
+
+test("excludes a side task when its parent has no visible messages", () => {
+  const temporaryRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), ".tmp");
+  fs.mkdirSync(temporaryRoot, { recursive: true });
+  const root = fs.mkdtempSync(path.join(temporaryRoot, "cmv-empty-parent-"));
+  try {
+    const sessions = path.join(root, "sessions");
+    const web = path.join(root, "web");
+    const output = path.join(root, "output");
+    fs.mkdirSync(sessions);
+    fs.mkdirSync(web);
+    fs.writeFileSync(path.join(web, "index.html"), "<h1>shell</h1>");
+    fs.writeFileSync(path.join(root, "index.jsonl"), `${JSON.stringify({ id: "empty-parent", thread_name: "空父对话" })}\n`);
+    fs.writeFileSync(path.join(sessions, "empty-parent.jsonl"), [
+      line("session_meta", { id: "empty-parent" }, "2026-01-01T00:00:00Z")
+    ].join("\n"));
+    fs.writeFileSync(path.join(sessions, "child.jsonl"), [
+      line("session_meta", {
+        id: "child-of-empty", parent_thread_id: "empty-parent",
+        source: { subagent: { thread_spawn: {
+          parent_thread_id: "empty-parent", depth: 1, agent_path: "/root/empty_parent_audit"
+        } } }
+      }, "2026-01-01T00:00:02Z"),
+      line("event_msg", { type: "user_message", message: "子任务" }, "2026-01-01T00:00:03Z")
+    ].join("\n"));
+
+    const contentKey = Buffer.alloc(32, 6);
+    const keys = createSigningKeyPair();
+    buildSnapshot({
       sessionsRoot: sessions, sessionIndexPath: path.join(root, "index.jsonl"), webDir: web,
       outputDir: output, contentKey, keyEnvelope: wrapContentKey(contentKey, "test-passphrase", 1000),
       publicKey: keys.publicKey, privateKey: keys.privateKey
     });
     const index = readEncryptedIndex(output, contentKey);
-    assert.equal(built.threads, 1);
-    assert.equal(index.threads[0].title, "Orphan audit");
-    assert.deepEqual(index.threads[0].relation, {
-      kind: "side-task", parentId: null, depth: 1, orphaned: true
-    });
+    assert.equal(index.threads.length, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
     try { fs.rmdirSync(temporaryRoot); } catch {}

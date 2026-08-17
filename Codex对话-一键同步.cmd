@@ -2,7 +2,7 @@
 setlocal
 chcp 65001 >nul
 pushd "%~dp0"
-node src\cli.mjs sync
+node --disable-warning=ExperimentalWarning src\cli.mjs sync
 set "code=%ERRORLEVEL%"
 popd
 pause
