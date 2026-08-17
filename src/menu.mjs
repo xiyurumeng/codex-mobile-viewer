@@ -26,7 +26,7 @@ function run(executable, args) {
   return result.status ?? 1;
 }
 
-const runCli = (...args) => run(process.execPath, [cli, ...args]);
+const runCli = (...args) => run(process.execPath, ["--disable-warning=ExperimentalWarning", cli, ...args]);
 const runPowerShell = (script) => run("powershell.exe", [
   "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(scripts, script)
 ]);

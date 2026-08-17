@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import {
-  buildThreadTree, canToggleConversationTitle, clampReaderScale, filterThreadTree,
+  canToggleConversationTitle, clampReaderScale,
   buildMessageOutline, manifestVersionChanged, normalizePassphrase,
   latestBatchStart, olderBatchStart, pointDistance, preserveScrollTop,
   preserveBottomOffset, preserveScrollRatio, readerScaleFromPinch,
@@ -105,29 +106,8 @@ test("builds a searchable outline from user questions only", () => {
   ]);
 });
 
-test("thread tree groups only explicit side tasks and keeps orphaned tasks visible", () => {
-  const roots = buildThreadTree([
-    { id: "root", updatedAt: "2026-07-30T02:00:00Z" },
-    { id: "child", updatedAt: "2026-07-30T03:00:00Z", relation: { kind: "side-task", parentId: "root" } },
-    { id: "fork", updatedAt: "2026-07-30T01:00:00Z", relation: { kind: "conversation", parentId: null } },
-    { id: "orphan", updatedAt: "2026-07-30T00:00:00Z", relation: { kind: "side-task", parentId: "missing" } }
-  ]);
-  assert.deepEqual(roots.map((node) => node.thread.id), ["root", "fork", "orphan"]);
-  assert.deepEqual(roots[0].children.map((node) => node.thread.id), ["child"]);
-});
-
-test("thread tree rejects cycles and search keeps the matching ancestor path", () => {
-  const roots = buildThreadTree([
-    { id: "root", updatedAt: "2026-07-30T03:00:00Z" },
-    { id: "child", updatedAt: "2026-07-30T02:00:00Z", relation: { kind: "side-task", parentId: "root" } },
-    { id: "grandchild", updatedAt: "2026-07-30T01:00:00Z", relation: { kind: "side-task", parentId: "child" } },
-    { id: "cycle-a", relation: { kind: "side-task", parentId: "cycle-b" } },
-    { id: "cycle-b", relation: { kind: "side-task", parentId: "cycle-a" } }
-  ]);
-  assert.ok(roots.some((node) => node.thread.id === "cycle-a"));
-  assert.ok(roots.some((node) => node.thread.id === "cycle-b"));
-  const filtered = filterThreadTree(roots, new Set(["grandchild"]));
-  assert.deepEqual(filtered.map((node) => node.thread.id), ["root"]);
-  assert.equal(filtered[0].children[0].thread.id, "child");
-  assert.equal(filtered[0].children[0].children[0].thread.id, "grandchild");
+test("thread list is flat and has no side-task tree controls", () => {
+  const source = fs.readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
+  assert.match(source, /threads\.forEach\(appendThread\)/u);
+  assert.doesNotMatch(source, /buildThreadTree|filterThreadTree|thread-toggle|侧边任务/u);
 });

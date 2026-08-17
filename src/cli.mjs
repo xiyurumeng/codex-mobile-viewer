@@ -8,7 +8,7 @@ import { acquireLock, ensureDir, readJson, sha256, walkFiles, writeJsonAtomic } 
 import {
   configPath, dataDir, distDir, projectRoot, sessionIndexPath, sessionsRoot, statePath, webDir
 } from "./node/paths.mjs";
-import { buildSnapshot } from "./node/snapshot.mjs";
+import { buildSnapshot, SNAPSHOT_BUILDER_REVISION } from "./node/snapshot.mjs";
 import { PARSER_REVISION } from "./core/parser.mjs";
 import { scheduledBudgetStatus, scheduledSlotId } from "./core/schedule.mjs";
 
@@ -151,10 +151,21 @@ function replaceDist(staging) {
   }
 }
 
+function cleanupStagingDirectories() {
+  let removed = 0;
+  for (const entry of fs.readdirSync(projectRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^dist\.staging\.\d+$/u.test(entry.name)) continue;
+    fs.rmSync(path.join(projectRoot, entry.name), { recursive: true, force: true });
+    removed += 1;
+  }
+  if (removed) log(`已清理 ${removed} 个上次失败遗留的暂存目录。`);
+}
+
 async function sync(args) {
   const release = acquireLock(lockPath);
   let contentKey;
   try {
+    cleanupStagingDirectories();
     const config = loadConfig();
     const state = readJson(statePath, { sequence: 0, deployHistory: [] });
     const scheduled = args.has("--scheduled") || args.has("--auto");
@@ -167,40 +178,50 @@ async function sync(args) {
     const scanFingerprint = sourceScanFingerprint();
     const webFingerprint = webContentFingerprint();
     const parserChanged = state.parserRevision !== PARSER_REVISION;
+    const snapshotBuilderChanged = state.snapshotBuilderRevision !== SNAPSHOT_BUILDER_REVISION;
     const webChanged = state.webFingerprint !== webFingerprint;
-    const needsBuild = state.requiresRebuild || state.sequence === 0 || parserChanged || webChanged || scanFingerprint !== state.scanFingerprint;
+    const needsBuild = state.requiresRebuild || state.sequence === 0 || parserChanged
+      || snapshotBuilderChanged || webChanged || scanFingerprint !== state.scanFingerprint;
     if (needsBuild) {
       const envelope = readJson(envelopePath);
       const secrets = loadSecrets();
       contentKey = secrets.contentKey;
       const staging = path.join(projectRoot, `dist.staging.${process.pid}`);
       fs.rmSync(staging, { recursive: true, force: true });
-      log("检测到会话变化，开始解析并执行隐私扫描。");
-      const built = buildSnapshot({
-        sessionsRoot, sessionIndexPath, webDir, outputDir: staging, previousOutputDir: distDir,
-        contentKey, keyEnvelope: envelope.keyEnvelope, publicKey: envelope.publicKey,
-        privateKey: secrets.privateKey, previousState: state
-      });
-      const oldCount = Object.keys(state.sources ?? {}).length;
-      const changed = built.changedThreads > 0 || oldCount !== Object.keys(built.sources).length
-        || state.sequence === 0 || state.requiresRebuild || parserChanged || webChanged;
-      if (changed) {
-        replaceDist(staging);
-        nextState = {
-          ...state, ...built, scanFingerprint, webFingerprint, parserRevision: PARSER_REVISION, requiresRebuild: false,
-          pendingDeployment: true, lastBuiltAt: built.generatedAt
-        };
-        writeJsonAtomic(statePath, nextState);
-        const redactionKinds = [...new Set(built.redactions.flatMap((item) => item.kinds))];
-        log(`本地快照完成：${built.threads} 个对话、${built.messages} 条消息，变化 ${built.changedThreads}，复用 ${built.reusedThreads}。`);
-        if (built.redactions.length) {
-          log(`已安全省略 ${built.redactions.length} 个含疑似凭据的标题或消息；类型：${redactionKinds.join("、")}。`, "WARN");
+      try {
+        log("检测到会话变化，开始解析并执行隐私扫描。");
+        const built = buildSnapshot({
+          sessionsRoot, sessionIndexPath, webDir, outputDir: staging, previousOutputDir: distDir,
+          contentKey, keyEnvelope: envelope.keyEnvelope, publicKey: envelope.publicKey,
+          privateKey: secrets.privateKey, previousState: state
+        });
+        const oldCount = Object.keys(state.sources ?? {}).length;
+        const changed = built.changedThreads > 0 || oldCount !== Object.keys(built.sources).length
+          || state.sequence === 0 || state.requiresRebuild || parserChanged
+          || snapshotBuilderChanged || webChanged;
+        if (changed) {
+          replaceDist(staging);
+          nextState = {
+            ...state, ...built, scanFingerprint, webFingerprint, parserRevision: PARSER_REVISION,
+            snapshotBuilderRevision: SNAPSHOT_BUILDER_REVISION, requiresRebuild: false,
+            pendingDeployment: true, lastBuiltAt: built.generatedAt
+          };
+          writeJsonAtomic(statePath, nextState);
+          const redactionKinds = [...new Set(built.redactions.flatMap((item) => item.kinds))];
+          log(`本地快照完成：${built.threads} 个对话、${built.messages} 条消息，变化 ${built.changedThreads}，复用 ${built.reusedThreads}。`);
+          if (built.redactions.length) {
+            log(`已安全省略 ${built.redactions.length} 个含疑似凭据的标题或消息；类型：${redactionKinds.join("、")}。`, "WARN");
+          }
+        } else {
+          nextState = {
+            ...state, scanFingerprint, webFingerprint, parserRevision: PARSER_REVISION,
+            snapshotBuilderRevision: SNAPSHOT_BUILDER_REVISION, requiresRebuild: false
+          };
+          writeJsonAtomic(statePath, nextState);
+          log("文件属性变化，但可见对话内容没有变化。");
         }
-      } else {
+      } finally {
         fs.rmSync(staging, { recursive: true, force: true });
-        nextState = { ...state, scanFingerprint, webFingerprint, parserRevision: PARSER_REVISION, requiresRebuild: false };
-        writeJsonAtomic(statePath, nextState);
-        log("文件属性变化，但可见对话内容没有变化。");
       }
     } else {
       log("本地会话没有变化。");

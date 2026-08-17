@@ -1,5 +1,5 @@
 import {
-  buildThreadTree, canToggleConversationTitle, clampReaderScale, filterThreadTree,
+  canToggleConversationTitle, clampReaderScale,
   buildMessageOutline, manifestVersionChanged, normalizePassphrase,
   latestBatchStart, olderBatchStart, pointDistance, preserveScrollTop,
   preserveBottomOffset, preserveScrollRatio, readerScaleFromPinch,
@@ -31,7 +31,6 @@ const state = {
   hintTimer: null, idleMinutes: 5, observedBytesPerSecond: 0,
   titleCollapsed: false, titleLayoutRequest: 0, lastScrollTop: 0,
   readerScale: 1, zoomGesture: null, zoomIndicatorTimer: null,
-  expandedThreadIds: new Set(),
   outlineThreadId: null, outlineEntries: [], outlineBuilt: false,
   outlineRequest: 0, outlineLoading: false, outlineQuery: "",
   manifestRequest: 0, refreshingManifest: false, refreshFeedbackTimer: null
@@ -646,21 +645,17 @@ function renderThreadList(query = "") {
   const normalized = query.trim().toLocaleLowerCase();
   const list = $("#thread-list");
   list.replaceChildren();
-  const matchingIds = new Set(state.index.threads.filter((thread) => {
+  const threads = state.index.threads.filter((thread) => {
     if (!normalized) return true;
     const cached = state.sessions.get(thread.id);
     return thread.title.toLocaleLowerCase().includes(normalized)
       || cachedSessionMessages(cached)
         .some((message) => message.text.toLocaleLowerCase().includes(normalized));
-  }).map((thread) => thread.id));
-  const tree = buildThreadTree(state.index.threads);
-  const visibleTree = normalized ? filterThreadTree(tree, matchingIds) : tree;
+  });
 
-  const appendNode = (node, depth = 0) => {
-    const thread = node.thread;
+  const appendThread = (thread) => {
     const row = document.createElement("div");
-    row.className = `thread-row${thread.id === state.selectedId ? " active" : ""}${depth ? " child" : ""}`;
-    row.style.setProperty("--thread-depth", String(depth));
+    row.className = `thread-row${thread.id === state.selectedId ? " active" : ""}`;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "thread-item";
@@ -668,41 +663,15 @@ function renderThreadList(query = "") {
     const title = document.createElement("strong");
     title.textContent = thread.title;
     const meta = document.createElement("span");
-    const kind = thread.relation?.kind === "side-task"
-      ? (thread.relation.orphaned ? "未归类侧边任务 · " : "侧边任务 · ")
-      : "";
-    meta.textContent = `${kind}${formatDate(thread.updatedAt)} · ${thread.messages} 条消息`;
+    meta.textContent = `${formatDate(thread.updatedAt)} · ${thread.messages} 条消息`;
     button.append(title, meta);
     button.addEventListener("click", () => openThread(thread));
     row.append(button);
-
-    const hasChildren = node.children.length > 0;
-    const expanded = normalized || state.expandedThreadIds.has(thread.id);
-    if (hasChildren) {
-      const toggle = document.createElement("button");
-      toggle.type = "button";
-      toggle.className = "thread-toggle";
-      toggle.setAttribute("aria-expanded", String(expanded));
-      toggle.setAttribute("aria-label", `${expanded ? "收起" : "展开"} ${thread.title} 的侧边任务`);
-      toggle.title = expanded ? "收起侧边任务" : "展开侧边任务";
-      toggle.textContent = expanded ? "⌄" : "›";
-      toggle.addEventListener("click", () => {
-        if (state.expandedThreadIds.has(thread.id)) state.expandedThreadIds.delete(thread.id);
-        else state.expandedThreadIds.add(thread.id);
-        renderThreadList($("#search").value);
-      });
-      row.append(toggle);
-    }
     list.append(row);
-    if (hasChildren && expanded) node.children.forEach((child) => appendNode(child, depth + 1));
   };
-  visibleTree.forEach((node) => appendNode(node));
-  const sideTaskCount = state.index.threads.filter((thread) => thread.relation?.kind === "side-task").length;
-  const conversationCount = state.index.threads.length - sideTaskCount;
-  $("#thread-count").textContent = sideTaskCount
-    ? `${conversationCount} 个对话 · ${sideTaskCount} 个侧边任务`
-    : `${conversationCount} 个对话`;
-  $("#search-state").textContent = normalized ? `${matchingIds.size} 项匹配` : "";
+  threads.forEach(appendThread);
+  $("#thread-count").textContent = `${state.index.threads.length} 个对话`;
+  $("#search-state").textContent = normalized ? `${threads.length} 项匹配` : "";
 }
 
 async function openThread(thread) {
@@ -1022,7 +991,6 @@ function clearPlaintext() {
   state.contentKey = null;
   state.index = null;
   state.sessions.clear();
-  state.expandedThreadIds.clear();
   state.openRequest += 1;
   state.searchRequest += 1;
   state.unlockRequest += 1;

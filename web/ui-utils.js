@@ -30,50 +30,6 @@ export function sortThreadsByUpdatedAt(threads) {
   });
 }
 
-export function buildThreadTree(threads) {
-  const nodes = new Map((threads ?? []).map((thread) => [thread.id, { thread, children: [] }]));
-  const roots = [];
-
-  const validParentId = (thread) => {
-    if (thread?.relation?.kind !== "side-task" || !nodes.has(thread.relation.parentId)) return null;
-    const seen = new Set([thread.id]);
-    let cursor = thread.relation.parentId;
-    while (cursor) {
-      if (seen.has(cursor)) return null;
-      seen.add(cursor);
-      const parent = nodes.get(cursor)?.thread;
-      cursor = parent?.relation?.kind === "side-task" ? parent.relation.parentId : null;
-    }
-    return thread.relation.parentId;
-  };
-
-  for (const node of nodes.values()) {
-    const parentId = validParentId(node.thread);
-    if (parentId) nodes.get(parentId).children.push(node);
-    else roots.push(node);
-  }
-  const sortNodes = (items) => {
-    items.sort((left, right) => {
-      const leftTime = Date.parse(left.thread?.updatedAt) || 0;
-      const rightTime = Date.parse(right.thread?.updatedAt) || 0;
-      return rightTime - leftTime;
-    });
-    items.forEach((item) => sortNodes(item.children));
-    return items;
-  };
-  return sortNodes(roots);
-}
-
-export function filterThreadTree(nodes, matches) {
-  const matchSet = matches instanceof Set ? matches : new Set(matches ?? []);
-  const visit = (node) => {
-    if (matchSet.has(node.thread.id)) return node;
-    const children = node.children.map(visit).filter(Boolean);
-    return children.length ? { ...node, children } : null;
-  };
-  return (nodes ?? []).map(visit).filter(Boolean);
-}
-
 export function resolveTheme(storedTheme, prefersDark = false) {
   if (storedTheme === "dark" || storedTheme === "light") return storedTheme;
   return prefersDark ? "dark" : "light";

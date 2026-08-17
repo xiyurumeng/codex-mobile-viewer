@@ -3,11 +3,12 @@ import path from "node:path";
 import { anonymousName, encryptAesGcm, signBytes } from "../core/crypto.mjs";
 import { assertSnapshotSafe, redactUnsafeSession } from "../core/privacy.mjs";
 import {
-  extractSessionDescriptor, latestTimestamp, parseSession, readThreadIndex, stableThreadFingerprint
+  extractSessionDescriptorFromFile, latestTimestamp, parseSessionFile, readThreadIndex, stableThreadFingerprint
 } from "../core/parser.mjs";
 import { ensureDir, sha256, walkFiles, writeAtomic, writeJsonAtomic } from "./files.mjs";
 
 const SNAPSHOT_SCHEMA_VERSION = 2;
+export const SNAPSHOT_BUILDER_REVISION = 5;
 const MESSAGE_CHUNK_SIZE = 40;
 
 function copyWebAssets(webDir, outputDir) {
@@ -84,46 +85,27 @@ export function buildSnapshot({ sessionsRoot, sessionIndexPath, webDir, outputDi
   let changedChunks = 0;
   let reusedChunks = 0;
   const redactions = [];
-  const discoveredSources = [];
-  const anonymousIds = new Map();
+  const parsedSources = [];
   for (const source of walkFiles(sessionsRoot, ".jsonl")) {
-    const raw = fs.readFileSync(source, "utf8");
-    const descriptor = extractSessionDescriptor(raw);
+    const descriptor = extractSessionDescriptorFromFile(source);
     if (!descriptor) continue;
-    discoveredSources.push({ raw, descriptor });
-  }
-  const sources = discoveredSources
-    .filter(({ descriptor }) => descriptor.relation.kind === "side-task" || titleIndex.has(descriptor.id))
-    .map(({ raw, descriptor }) => {
-      const anonymousId = anonymousName(contentKey, "thread", descriptor.id);
-      anonymousIds.set(descriptor.id, anonymousId);
-      return { raw, descriptor, anonymousId };
-    });
-  for (const { raw, descriptor, anonymousId } of sources) {
-    const sessionId = descriptor.id;
-    const metadata = titleIndex.get(sessionId);
-    const parsedSession = parseSession(raw, {
+    if (descriptor.relation.kind === "side-task" || !titleIndex.has(descriptor.id)) continue;
+    const anonymousId = anonymousName(contentKey, "thread", descriptor.id);
+    const metadata = titleIndex.get(descriptor.id);
+    const parsedSession = parseSessionFile(source, {
       title: metadata?.title ?? descriptor.fallbackTitle ?? "未命名对话"
     });
     const sanitized = redactUnsafeSession(parsedSession);
-    const session = sanitized.session;
-    if (!session.messages.length) continue;
+    if (!sanitized.session.messages.length) continue;
+    parsedSources.push({ descriptor, anonymousId, metadata, sanitized, session: sanitized.session });
+  }
+  for (const { descriptor, anonymousId, metadata, sanitized, session } of parsedSources) {
     for (const redaction of sanitized.redactions) {
       redactions.push({ thread: anonymousId, ...redaction });
     }
     assertSnapshotSafe(session);
     const updatedAt = latestTimestamp(metadata?.updatedAt, session.updatedAt);
-    const parentId = descriptor.relation.kind === "side-task"
-      ? anonymousIds.get(descriptor.relation.parentSessionId) ?? null
-      : null;
-    const relation = descriptor.relation.kind === "side-task"
-      ? {
-          kind: "side-task",
-          parentId,
-          depth: descriptor.relation.depth,
-          orphaned: !parentId
-        }
-      : { kind: "conversation", parentId: null, depth: 0, orphaned: false };
+    const relation = { kind: "conversation", parentId: null, depth: 0, orphaned: false };
     assertSnapshotSafe(relation);
     const fingerprint = stableThreadFingerprint({ ...session, updatedAt, relation });
     const chunks = buildMessageChunks(session, anonymousId, contentKey);
